@@ -1801,7 +1801,7 @@
       <div class="flex items-center gap-2 bg-[#1a1d26] border border-slate-700/80 px-3 py-1.5 rounded-lg">
         <div class="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_8px_#38bdf8]"></div>
         <span class="font-extrabold tracking-wider text-white text-sm sm:text-base">AVID <span class="text-sky-400">S4</span></span>
-        <span class="hidden md:inline-block text-[11px] font-mono-tech text-slate-400 border-l border-slate-700 pl-2">EUCON SURFACE SIMULATOR v5</span>
+        <span class="hidden md:inline-block text-[11px] font-mono-tech text-slate-400 border-l border-slate-700 pl-2">EUCON SURFACE SIMULATOR v5.1</span>
       </div>
 
       <!-- Audio Engine Status -->
@@ -2616,10 +2616,14 @@
           return;
         }
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        this.ctx = new AudioCtx();
+        this.ctx = new AudioCtx({ latencyHint: "playback" }); // larger buffer, far fewer dropouts
         this.masterGain = this.ctx.createGain();
         this.masterGain.gain.value = 0.55;
-        this.masterGain.connect(this.ctx.destination);
+        const limiter = this.ctx.createDynamicsCompressor();
+        limiter.threshold.value = -8; limiter.knee.value = 4; limiter.ratio.value = 20;
+        limiter.attack.value = 0.002; limiter.release.value = 0.15;
+        const trim = this.ctx.createGain(); trim.gain.value = 0.8;
+        this.masterGain.connect(limiter).connect(trim).connect(this.ctx.destination);
         this.isInitialized = true;
         this.noiseBuffer = this.ctx.createBuffer(1, this.ctx.sampleRate, this.ctx.sampleRate);
         const nd = this.noiseBuffer.getChannelData(0);
@@ -2667,7 +2671,7 @@
         };
         v.input.connect(v.hpf).connect(v.low).connect(v.mid).connect(v.high).connect(v.comp).connect(v.fader).connect(v.pan);
         v.pan.connect(v.mon); v.pan.connect(v.meter); v.meter.fftSize = 1024;
-        const len = Math.floor(c.sampleRate * 1.8), ir = c.createBuffer(2, len, c.sampleRate);
+        const len = Math.floor(c.sampleRate * 1.2), ir = c.createBuffer(2, len, c.sampleRate);
         for (let ch = 0; ch < 2; ch++) {
           const d = ir.getChannelData(ch);
           for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
@@ -2684,7 +2688,11 @@
       updateVoxChain() {
         if (!this.vox) return;
         const v = this.vox, t = state.tracks[6], now = this.ctx.currentTime;
-        const set = (p, x) => p.setTargetAtTime(x, now, 0.02);
+        const set = (p, x) => {
+          if (p.lastTarget !== undefined && Math.abs(p.lastTarget - x) < 1e-6) return;
+          p.lastTarget = x;
+          p.setTargetAtTime(x, now, 0.02);
+        };
         const dbToGain = (db) => db <= -59.5 ? 0 : Math.pow(10, db / 20);
         const anySolo = state.tracks.some(x => x.solo);
         const audible = !t.mute && !(anySolo && !t.solo);
@@ -2816,7 +2824,8 @@
             osc.frequency.setValueAtTime(punch, time);
             osc.frequency.exponentialRampToValueAtTime(42, time + 0.14);
 
-            gain.gain.setValueAtTime(g * 0.9, time);
+            gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(g * 0.9, time + 0.004);
             gain.gain.exponentialRampToValueAtTime(0.001, time + 0.26);
 
             osc.connect(gain);
@@ -2831,27 +2840,23 @@
         if (song.snare.includes(step)) {
           const g = this.getEffectiveTrackGain(snareTrack);
           if (g > 0.001) {
-            // Noise burst
-            const bufferSize = this.ctx.sampleRate * 0.18;
-            const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-            const data = buffer.getChannelData(0);
-            for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
-
             const noise = this.ctx.createBufferSource();
-            noise.buffer = buffer;
+            noise.buffer = this.noiseBuffer;
 
             const filter = this.ctx.createBiquadFilter();
             filter.type = "highpass";
             filter.frequency.value = 900 + snareTrack.eq.highGain * 80;
 
             const gain = this.ctx.createGain();
-            gain.gain.setValueAtTime(g * 0.55, time);
+            gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(g * 0.55, time + 0.004);
             gain.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
 
             noise.connect(filter);
             filter.connect(gain);
             gain.connect(this.masterGain);
             noise.start(time);
+            noise.stop(time + 0.19);
           }
           snareTrack.meterLevel = Math.min(1, 0.72 + Math.random() * 0.22);
         }
@@ -2860,13 +2865,8 @@
         if (step % song.hatEvery === 0) {
           const g = this.getEffectiveTrackGain(hatTrack);
           if (g > 0.001) {
-            const bufferSize = this.ctx.sampleRate * 0.06;
-            const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-            const data = buffer.getChannelData(0);
-            for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
-
             const noise = this.ctx.createBufferSource();
-            noise.buffer = buffer;
+            noise.buffer = this.noiseBuffer;
 
             const hp = this.ctx.createBiquadFilter();
             hp.type = "highpass";
@@ -2874,13 +2874,15 @@
 
             const gain = this.ctx.createGain();
             const accent = (step % 4 === 2) ? 0.28 : 0.15;
-            gain.gain.setValueAtTime(g * accent, time);
+            gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(g * accent, time + 0.004);
             gain.gain.exponentialRampToValueAtTime(0.001, time + 0.055);
 
             noise.connect(hp);
             hp.connect(gain);
             gain.connect(this.masterGain);
             noise.start(time);
+            noise.stop(time + 0.06);
           }
           hatTrack.meterLevel = Math.min(1, 0.45 + Math.random() * 0.25);
         }
@@ -2899,7 +2901,8 @@
             filter.type = "lowpass";
             filter.frequency.setValueAtTime(320 + bassTrack.eq.midGain * 45, time);
 
-            gain.gain.setValueAtTime(g * 0.42, time);
+            gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(g * 0.42, time + 0.004);
             gain.gain.exponentialRampToValueAtTime(0.001, time + 0.24);
 
             osc.connect(filter);
@@ -2922,7 +2925,8 @@
                 const gain = this.ctx.createGain();
                 osc.type = "triangle";
                 osc.frequency.setValueAtTime(f * (idx === 1 ? 1.003 : 0.997), time);
-                gain.gain.setValueAtTime(g * 0.08, time);
+                gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(g * 0.08, time + 0.004);
                 gain.gain.exponentialRampToValueAtTime(0.001, time + 0.85);
                 osc.connect(gain);
                 gain.connect(this.masterGain);
@@ -2950,7 +2954,8 @@
           const osc = this.ctx.createOscillator();
           const gain = this.ctx.createGain();
           osc.frequency.setValueAtTime(step === 0 ? 1500 : 1000, time);
-          gain.gain.setValueAtTime(0.15, time);
+          gain.gain.setValueAtTime(0.0001, time);
+            gain.gain.linearRampToValueAtTime(0.15, time + 0.004);
           gain.gain.exponentialRampToValueAtTime(0.001, time + 0.04);
           osc.connect(gain);
           gain.connect(this.masterGain);
@@ -2963,7 +2968,9 @@
         if (!state.isPlaying || !this.isInitialized) return;
         this.updateVoxChain();
         const secondsPer16th = (60.0 / this.tempo) / 4;
-        while (this.nextNoteTime < this.ctx.currentTime + 0.1) {
+        if (this.nextNoteTime < this.ctx.currentTime) this.nextNoteTime = this.ctx.currentTime + 0.05;
+        const ahead = document.hidden ? 1.5 : 0.25;   // background tabs get slow timers
+        while (this.nextNoteTime < this.ctx.currentTime + ahead) {
           this.triggerStep(this.stepCounter, this.nextNoteTime);
           this.nextNoteTime += secondsPer16th;
           this.stepCounter = (this.stepCounter + 1) % 32;
@@ -4083,12 +4090,16 @@
       document.getElementById("timecodeDisplay").textContent = `${pad(hr)}:${pad(min)}:${pad(sec)}:${pad(frames)}`;
     }
 
-    let lastTick = 0, frameCarry = 0;
+    let lastTick = 0, frameCarry = 0, lastBridge = 0;
+    function drawBridge(ts) {
+      if (ts - lastBridge < 50) return;
+      lastBridge = ts;
+      renderTftMeterBridge();
+    }
     function animationLoop(ts = 0) {
       const elapsed = lastTick ? Math.min(250, ts - lastTick) : 0;
       lastTick = ts;
       updateVoxDeck();
-      audioEngine.updateVoxChain();
       if (state.isPlaying) {
         frameCarry += elapsed * 0.03;
         state.playheadFrames += Math.floor(frameCarry);
@@ -4109,7 +4120,7 @@
           }
         });
 
-        renderTftMeterBridge();
+        drawBridge(ts);
       } else {
         // Decay meters smoothly when stopped
         let needsRedraw = false;
@@ -4119,7 +4130,7 @@
             needsRedraw = true;
           }
         });
-        if (needsRedraw) renderTftMeterBridge();
+        if (needsRedraw) drawBridge(ts);
       }
 
       requestAnimationFrame(animationLoop);
